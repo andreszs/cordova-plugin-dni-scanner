@@ -19,6 +19,7 @@ final class FrameAnalyzer implements ImageAnalysis.Analyzer {
     private final Listener listener;
     private long lastAnalysisMs;
     private volatile boolean enabled = true;
+    private volatile boolean resetPending;
 
     FrameAnalyzer(ScannerConfig config, ScanChecks checks, DetectionRegion detectionRegion,
                   Listener listener) {
@@ -29,6 +30,12 @@ final class FrameAnalyzer implements ImageAnalysis.Analyzer {
 
     @Override
     public void analyze(@NonNull ImageProxy image) {
+        if (resetPending) {
+            // Applied on the analysis thread so callers never block on a frame
+            // that is still being processed.
+            resetPending = false;
+            tracker.reset();
+        }
         long now = SystemClock.elapsedRealtime();
         if (!enabled || now - lastAnalysisMs < config.analysisIntervalMs) {
             image.close();
@@ -49,9 +56,16 @@ final class FrameAnalyzer implements ImageAnalysis.Analyzer {
     }
 
     void setEnabled(boolean enabled) {
-        this.enabled = enabled;
         if (!enabled) {
-            tracker.reset();
+            resetPending = true;
         }
+        this.enabled = enabled;
+    }
+
+    /** Releases native tracker buffers; call on the analysis executor. */
+    void release() {
+        resetPending = false;
+        enabled = false;
+        tracker.close();
     }
 }

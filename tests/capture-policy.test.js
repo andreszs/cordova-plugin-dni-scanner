@@ -39,7 +39,7 @@ assert(androidEngine.includes('if (checks.perspective)'));
 assert(iosTypes.includes('perspective = bool("perspective", false)'));
 assert(iosEngine.includes('if checks.perspective'));
 
-// Visual stability is short; inertial sensors never veto a started or manual capture.
+// Visual stability is short; on Android inertial sensors gate automatic capture only.
 assert(androidConfig.includes('final int stableFrames = 2'));
 assert(androidConfig.includes('final long stableDurationMs = 220L'));
 assert(!androidActivity.includes('if (!manual && checks.stability && !motion.stable)'));
@@ -59,7 +59,8 @@ assert(androidTracker.includes('MAX_FLOW_ONLY_FRAMES = 5'));
 assert(iosTracker.includes('missedFrames <= 5'));
 assert(androidEngine.includes('MIN_EDGE_SUPPORT = 0.41f'));
 assert(androidEngine.includes('MIN_SIDE_EDGE_SUPPORT = 0.22f'));
-assert(androidEngine.includes('solidity < 0.55f'));
+assert(androidEngine.includes('MIN_CANDIDATE_SOLIDITY = 0.55f'));
+assert(androidEngine.includes('solidity < MIN_CANDIDATE_SOLIDITY'));
 assert(iosEngine.includes('guard score >= 0.40'));
 assert(iosTypes.includes('enum DNIDocumentShapeGate'));
 assert(iosEngine.includes('DNIDocumentShapeGate.accepts'));

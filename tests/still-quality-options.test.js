@@ -35,7 +35,15 @@ assert(androidStill.includes('OpenCvDocumentEngine'));
 assert(androidActivity.includes('startFocusAndMetering(action)'));
 assert(!androidActivity.includes('config.focusMeteringTimeoutMs'));
 assert(androidActivity.includes('postDelayed(this::captureStillImage, config.captureDelayMs)'));
-assert(!androidActivity.includes('motionMonitor.hasMovedSince(captureMotionSequence)'));
+// Android automatic capture waits for a quiet phone and discards stills exposed
+// during motion; manual capture and sensorless devices are never blocked.
+assert(androidConfig.includes('captureMotionQuietMs = 450L'));
+assert(androidConfig.includes('captureMotionMaxWaitMs = 3000L'));
+assert(androidConfig.includes('maxMotionRejectedStills = 2'));
+assert(androidActivity.includes('deviceQuietForAutomaticCapture()'));
+assert(androidActivity.includes('return !captureIsManual'));
+assert(androidActivity.includes('motionRejectedStills < config.maxMotionRejectedStills'));
+assert(androidActivity.includes('motionMonitor.hasMovedSince(captureMotionSequence)'));
 assert(androidActivity.includes('instructionStateStabilizer.update'));
 assert(!androidActivity.includes('AnalysisResult.State.FOCUSING'));
 assert(androidActivity.includes('AnalysisResult.State.PROCESSING'));

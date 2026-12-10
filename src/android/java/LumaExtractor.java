@@ -29,35 +29,52 @@ final class LumaExtractor {
         int rowStride = plane.getRowStride();
         int pixelStride = plane.getPixelStride();
 
+        // The buffer offset of every rotated/scaled sample is separable into a term
+        // that depends only on the output column and one that depends only on the
+        // output row. Precomputing both removes the per-pixel rotation switch and
+        // multiplications from the hot loop while sampling exactly the same pixels.
+        int[] columnOffsets = new int[outputWidth];
+        int[] rowOffsets = new int[outputHeight];
+        for (int x = 0; x < outputWidth; x++) {
+            int rotatedX = Math.min(rotatedWidth - 1, (int) (x / scale));
+            switch (rotation) {
+                case 90:
+                    columnOffsets[x] = (crop.top + sourceHeight - 1 - rotatedX) * rowStride;
+                    break;
+                case 180:
+                    columnOffsets[x] = (crop.left + sourceWidth - 1 - rotatedX) * pixelStride;
+                    break;
+                case 270:
+                    columnOffsets[x] = (crop.top + rotatedX) * rowStride;
+                    break;
+                default:
+                    columnOffsets[x] = (crop.left + rotatedX) * pixelStride;
+                    break;
+            }
+        }
         for (int y = 0; y < outputHeight; y++) {
             int rotatedY = Math.min(rotatedHeight - 1, (int) (y / scale));
+            switch (rotation) {
+                case 90:
+                    rowOffsets[y] = (crop.left + rotatedY) * pixelStride;
+                    break;
+                case 180:
+                    rowOffsets[y] = (crop.top + sourceHeight - 1 - rotatedY) * rowStride;
+                    break;
+                case 270:
+                    rowOffsets[y] = (crop.left + sourceWidth - 1 - rotatedY) * pixelStride;
+                    break;
+                default:
+                    rowOffsets[y] = (crop.top + rotatedY) * rowStride;
+                    break;
+            }
+        }
+
+        int outputIndex = 0;
+        for (int y = 0; y < outputHeight; y++) {
+            int rowOffset = rowOffsets[y];
             for (int x = 0; x < outputWidth; x++) {
-                int rotatedX = Math.min(rotatedWidth - 1, (int) (x / scale));
-                int sourceX;
-                int sourceY;
-                switch (rotation) {
-                    case 90:
-                        sourceX = rotatedY;
-                        sourceY = sourceHeight - 1 - rotatedX;
-                        break;
-                    case 180:
-                        sourceX = sourceWidth - 1 - rotatedX;
-                        sourceY = sourceHeight - 1 - rotatedY;
-                        break;
-                    case 270:
-                        sourceX = sourceWidth - 1 - rotatedY;
-                        sourceY = rotatedX;
-                        break;
-                    default:
-                        sourceX = rotatedX;
-                        sourceY = rotatedY;
-                        break;
-                }
-                int bufferX = crop.left + sourceX;
-                int bufferY = crop.top + sourceY;
-                int outputIndex = y * outputWidth + x;
-                int luma = buffer.get(bufferY * rowStride + bufferX * pixelStride) & 0xff;
-                output[outputIndex] = (byte) luma;
+                output[outputIndex++] = buffer.get(rowOffset + columnOffsets[x]);
             }
         }
         // Rectangle detection only needs luminance. Avoid doing an RGB conversion for

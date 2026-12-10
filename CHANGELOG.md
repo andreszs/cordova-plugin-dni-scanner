@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 - 2026-12-10
+
+- Android: automatic capture now waits for the inertial sensors to report a quiet phone (450 ms without rotation or acceleration above the motion thresholds) before the shutter, showing "Mantené el teléfono quieto" meanwhile. A capture whose pre-shutter delay or exposure coincides with device motion is discarded and retried, because Laplacian sharpness does not detect directional motion blur. The gate cannot block a session: it is skipped on devices without sensors, relaxed after 3 s of continuous waiting, limited to two discarded stills, and never applied to manual capture.
+- Android: faster contour scoring. Edge evidence is read from a heap copy of the edge map instead of one JNI `Mat.get()` per sampled pixel, contours use `CHAIN_APPROX_SIMPLE`, and contours too small to ever pass the area/solidity gates are skipped up front. Detection results are unchanged.
+- Android: preview luma extraction precomputes its rotation/scale offsets, and the optical-flow tracker keeps the current frame instead of cloning it every analysis.
+- Android: document-centred AF/AE now runs once per acquired document, again only if the card moves or focus is still insufficient, and never on a `READY` frame right before the shutter, avoiding lens hunting and blurred stills.
+- Android: the preview geometry used for the still crop is frozen when the exposure starts (`onCaptureStarted`) instead of after the JPEG is saved, and a still detection with clearly stronger edge evidence replaces a stale preview track.
+- Android: `timeoutMs` no longer discards a still that is already being captured or validated, and tracker resets no longer block the UI thread.
 
 ## 0.4.1 - 2026-11-12
 

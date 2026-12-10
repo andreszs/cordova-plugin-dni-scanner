@@ -189,7 +189,7 @@ Only one scan may run at a time.
 | `documentSize` | Rejects a card that is too close or too far. |
 | `centering` | Requires the card near the guide. |
 | `perspective` | When enabled, requires the card to be within 4 degrees of horizontal while accepting clean moderate perspective up to 12 degrees. Wider exit limits stabilize tracking but never authorize capture; visible instructions also use time hysteresis. When disabled, moderate alignment/perspective does not block, but the detector still requires a convex, reasonable, complete four-corner card. |
-| `stability` | Keeps the short visual two-frame confirmation. Inertial sensors remain diagnostic metadata and do not veto automatic or manual capture. |
+| `stability` | Keeps the short visual two-frame confirmation. Independently of this flag, Android automatic capture waits for the inertial sensors to report a quiet phone and retries a still exposed during motion; on iOS they remain diagnostic metadata. Manual capture is never vetoed. |
 | `sharpness` | Rejects blur using Laplacian variance. |
 | `brightness` | Rejects under/overexposure and severe clipping. |
 | `glare` | Rejects large localized reflections. |

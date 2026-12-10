@@ -59,10 +59,15 @@ import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 public final class DniScannerActivity extends Activity implements LifecycleOwner, FrameAnalyzer.Listener {
     private static final long SUCCESS_VISUAL_FEEDBACK_MS = 260L;
+    private static final long FOCUS_RETRY_INTERVAL_MS = 1200L;
+    private static final long FOCUS_IN_FLIGHT_TIMEOUT_MS = 2500L;
+    private static final float FOCUS_REFRESH_DISTANCE = 0.15f;
+    private static final long TIMEOUT_CAPTURE_GRACE_MS = 1000L;
     private static final String TRACE_TAG = "DniScannerTrace";
 
     public static final String EXTRA_OPTIONS_JSON = "dniScanner.options";
@@ -88,6 +93,7 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
     private ImageAnalysis imageAnalysis;
     private FrameAnalyzer frameAnalyzer;
     private DetectionRegion detectionRegion;
+    private static final String HOLD_DEVICE_STILL_TEXT = "Mantené el teléfono quieto";
     private DeviceMotionMonitor motionMonitor;
     private InstructionStateStabilizer instructionStateStabilizer;
     private ScanProfile scanProfile;
@@ -117,6 +123,10 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
     private volatile int latestFrameWidth;
     private volatile int latestFrameHeight;
     private long captureMotionSequence;
+    private boolean captureIsManual;
+    private boolean captureMotionGateRelaxed;
+    private long motionGateSinceMs;
+    private int motionRejectedStills;
     private MotionSnapshot capturedMotion;
     private String capturedOrientation;
     private DniScannerSuccessBeep successBeep;
@@ -125,6 +135,10 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
     private int capturedPreviewWidth;
     private int capturedPreviewHeight;
     private long lastWarmFocusMs;
+    private boolean focusInFlight;
+    private float lastFocusX = Float.NaN;
+    private float lastFocusY = Float.NaN;
+    private volatile boolean shutterQuadCaptured;
     private AnalysisResult.State lastTraceState;
     private long lastTraceAnalysisMs;
     private final DisplayManager.DisplayListener displayRotationListener =
@@ -283,12 +297,11 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
         if (timeoutRunnable != null) {
             mainHandler.removeCallbacks(timeoutRunnable);
         }
-        if (frameAnalyzer != null) {
-            frameAnalyzer.setEnabled(false);
-        }
         if (imageAnalysis != null) {
             imageAnalysis.clearAnalyzer();
         }
+        retireAnalyzer(frameAnalyzer);
+        frameAnalyzer = null;
         if (cameraProvider != null) {
             cameraProvider.unbindAll();
         }
@@ -298,7 +311,8 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
         if (successBeep != null) {
             successBeep.close();
         }
-        analysisExecutor.shutdownNow();
+        // Let the queued analyzer release run; it only frees native buffers.
+        analysisExecutor.shutdown();
         captureExecutor.shutdownNow();
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY);
         super.onDestroy();
@@ -496,12 +510,12 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
             scheduleCameraBindAfterLayout();
             return;
         }
-        if (frameAnalyzer != null) {
-            frameAnalyzer.setEnabled(false);
-        }
         if (imageAnalysis != null) {
             imageAnalysis.clearAnalyzer();
         }
+        retireAnalyzer(frameAnalyzer);
+        frameAnalyzer = null;
+        resetFocusTracking();
         cameraProvider.unbindAll();
         Preview preview = new Preview.Builder()
             .setTargetRotation(targetRotation)
@@ -606,6 +620,19 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
             }
             enableAnalysisAfterZoomReset(boundCamera, boundAnalyzer);
         }, ContextCompat.getMainExecutor(this));
+    }
+
+    /** Disables an analyzer and frees its native buffers on the analysis thread. */
+    private void retireAnalyzer(@Nullable FrameAnalyzer analyzer) {
+        if (analyzer == null) {
+            return;
+        }
+        analyzer.setEnabled(false);
+        try {
+            analysisExecutor.execute(analyzer::release);
+        } catch (RejectedExecutionException ignored) {
+            // Executor already stopped during teardown; the process reclaims it.
+        }
     }
 
     private void enableAnalysisAfterZoomReset(
@@ -768,14 +795,33 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
                 frameHeight,
                 statusText(instructionState)
             );
-            if (finalDisplayedResult.detection != null
-                && (finalDisplayedResult.state == AnalysisResult.State.HOLD_STILL
-                    || finalDisplayedResult.state == AnalysisResult.State.WAITING_FOR_FOCUS
-                    || finalDisplayedResult.state == AnalysisResult.State.READY)) {
+            if (finalDisplayedResult.detection == null) {
+                // Track lost: the next acquired document gets a fresh AF/AE pass.
+                resetFocusTracking();
+            } else if (finalDisplayedResult.state != AnalysisResult.State.READY) {
+                // Never start an AF scan on a READY frame: the shutter follows
+                // within ~65 ms and a lens sweep would blur the still.
                 warmFocusAtDocument(finalDisplayedResult);
             }
-            if (autoCapture && finalDisplayedResult.state == AnalysisResult.State.READY) {
-                beginAutomaticCapture();
+            if (finalDisplayedResult.state != AnalysisResult.State.READY) {
+                motionGateSinceMs = 0L;
+            } else if (autoCapture) {
+                if (deviceQuietForAutomaticCapture()) {
+                    beginAutomaticCapture();
+                } else {
+                    // The document is framed but the phone is still moving: a
+                    // shutter now would return a motion-blurred still.
+                    AnalysisResult holdResult = copyAnalysisWithState(
+                        finalDisplayedResult,
+                        AnalysisResult.State.HOLD_STILL
+                    );
+                    overlayView.update(
+                        holdResult,
+                        frameWidth,
+                        frameHeight,
+                        HOLD_DEVICE_STILL_TEXT
+                    );
+                }
             }
         });
     }
@@ -798,6 +844,41 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
         beginCapture(false);
     }
 
+    /**
+     * Automatic capture waits for the inertial sensors to report a quiet phone.
+     * Devices without sensors, and hands that never settle within the maximum
+     * wait, are not blocked: the still sharpness check remains the last gate.
+     */
+    private boolean deviceQuietForAutomaticCapture() {
+        MotionSnapshot motion = motionSnapshot();
+        long now = android.os.SystemClock.elapsedRealtime();
+        boolean quiet = motion.stable
+            && (!motion.sampling || motion.quietDurationMs >= config.captureMotionQuietMs);
+        if (quiet) {
+            motionGateSinceMs = 0L;
+            captureMotionGateRelaxed = false;
+            return true;
+        }
+        if (motionGateSinceMs == 0L) {
+            motionGateSinceMs = now;
+            trace("capture:motion_gate waiting motion=" + motionText(motion));
+        }
+        if (now - motionGateSinceMs >= config.captureMotionMaxWaitMs) {
+            trace("capture:motion_gate relaxed motion=" + motionText(motion));
+            motionGateSinceMs = 0L;
+            captureMotionGateRelaxed = true;
+            return true;
+        }
+        return false;
+    }
+
+    private boolean motionVetoesAutomaticStill() {
+        return !captureIsManual
+            && !captureMotionGateRelaxed
+            && motionMonitor != null
+            && motionMonitor.hasMovedSince(captureMotionSequence);
+    }
+
     private void beginCapture(boolean manual) {
         if (capturing || imageCapture == null || completed) {
             return;
@@ -805,6 +886,11 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
         MotionSnapshot motion = motionSnapshot();
         lockAutoOrientationForCapture();
         capturing = true;
+        captureIsManual = manual;
+        if (manual) {
+            captureMotionGateRelaxed = false;
+        }
+        motionGateSinceMs = 0L;
         captureReferenceQuad = latestAnalysis == null || latestAnalysis.detection == null
             ? null : latestAnalysis.detection.quad;
         trace("capture:begin manual=" + manual
@@ -829,6 +915,12 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
             + " detection=" + detectionText(
                 latestAnalysis == null ? null : latestAnalysis.detection
             ));
+        if (motionVetoesAutomaticStill()) {
+            // The phone moved during the pre-capture delay.
+            trace("capture:motion_veto stage=shutter");
+            retryAfterDeviceMotion();
+            return;
+        }
         showCaptureStage(
             AnalysisResult.State.CAPTURING,
             "Tomando foto",
@@ -839,6 +931,8 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
         capturedPreviewWidth = latestFrameWidth;
         capturedPreviewHeight = latestFrameHeight;
         captureMotionSequence = motion.motionSequence;
+        shutterQuadCaptured = false;
+        long shutterRequestedAtMs = android.os.SystemClock.elapsedRealtime();
         File directory = new File(getCacheDir(), "dni-scanner");
         if (!directory.exists() && !directory.mkdirs()) {
             finishWithError("PROCESSING_FAILED", "No se pudo preparar el almacenamiento temporal.", false);
@@ -849,14 +943,22 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
         imageCapture.takePicture(outputOptions, captureExecutor,
             new ImageCapture.OnImageSavedCallback() {
                 @Override
+                public void onCaptureStarted() {
+                    // The sensor exposure starts now. The latest preview analysis is
+                    // the closest geometry to the still; frames analysed after this
+                    // point may already reflect the hand moving after the shot.
+                    freezeShutterPreview("capture:shutter_preview", shutterRequestedAtMs);
+                }
+
+                @Override
                 public void onImageSaved(@NonNull ImageCapture.OutputFileResults outputFileResults) {
-                    trace("capture:image_saved bytes=" + rawFile.length());
-                    AnalysisResult current = latestAnalysis;
-                    if (current != null && current.detection != null) {
-                        capturedPreviewQuad = current.detection.quad;
-                        capturedPreviewWidth = latestFrameWidth;
-                        capturedPreviewHeight = latestFrameHeight;
-                        trace("capture:final_preview detection=" + detectionText(current.detection));
+                    trace("capture:image_saved bytes=" + rawFile.length()
+                        + " latency=" + (android.os.SystemClock.elapsedRealtime()
+                            - shutterRequestedAtMs) + "ms");
+                    if (!shutterQuadCaptured) {
+                        // Devices without capture-start callbacks fall back to the
+                        // most recent preview geometry.
+                        freezeShutterPreview("capture:final_preview", shutterRequestedAtMs);
                     }
                     // Keep the preview/session alive while post-processing, but
                     // stop redundant frame analysis once the shutter result exists.
@@ -864,9 +966,18 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
                         frameAnalyzer.setEnabled(false);
                     }
                     MotionSnapshot motion = motionSnapshot();
-                    // Motion is gated immediately before the shutter. Once a JPEG
-                    // exists, its measured sharpness is a more reliable verdict
-                    // than a transient sensor spike during camera processing.
+                    // Laplacian sharpness does not catch directional motion blur,
+                    // so a still exposed while the phone moved is discarded. The
+                    // count is bounded: after that, sharpness alone decides.
+                    if (motionVetoesAutomaticStill()
+                        && motionRejectedStills < config.maxMotionRejectedStills) {
+                        motionRejectedStills++;
+                        trace("capture:motion_veto stage=exposure count="
+                            + motionRejectedStills + " motion=" + motionText(motion));
+                        rawFile.delete();
+                        retryAfterDeviceMotion();
+                        return;
+                    }
                     capturedMotion = motion;
                     mainHandler.post(() -> {
                         if (completed || isFinishing()) {
@@ -889,6 +1000,20 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
                 }
             }
         );
+    }
+
+    private void freezeShutterPreview(String label, long shutterRequestedAtMs) {
+        AnalysisResult current = latestAnalysis;
+        int frameWidth = latestFrameWidth;
+        int frameHeight = latestFrameHeight;
+        if (current != null && current.detection != null && frameWidth > 0 && frameHeight > 0) {
+            capturedPreviewQuad = current.detection.quad;
+            capturedPreviewWidth = frameWidth;
+            capturedPreviewHeight = frameHeight;
+            shutterQuadCaptured = true;
+            trace(label + " after=" + (android.os.SystemClock.elapsedRealtime()
+                - shutterRequestedAtMs) + "ms detection=" + detectionText(current.detection));
+        }
     }
 
     private void processCapturedImage(File rawFile, File directory) {
@@ -965,7 +1090,7 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
             diagnostic.motion = motion;
         }
         retryAfterInvalidStill(
-            statusText(AnalysisResult.State.HOLD_STILL),
+            HOLD_DEVICE_STILL_TEXT,
             diagnostic,
             latestFrameWidth,
             latestFrameHeight
@@ -1132,21 +1257,58 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
         );
     }
 
+    private void resetFocusTracking() {
+        lastFocusX = Float.NaN;
+        lastFocusY = Float.NaN;
+    }
+
+    /**
+     * Document-centred AF/AE. Each request triggers a full AF scan, so it is issued
+     * once per acquired document, again only if the card moves materially, and
+     * otherwise only while the frame is still reported as out of focus. Repeating
+     * it on a fixed cadence made the lens hunt while the user was holding steady.
+     */
     private void warmFocusAtDocument(AnalysisResult analysis) {
         long now = android.os.SystemClock.elapsedRealtime();
-        if (camera == null || analysis.detection == null || now - lastWarmFocusMs < 900L
-            || latestFrameWidth <= 0 || latestFrameHeight <= 0) {
+        int frameWidth = latestFrameWidth;
+        int frameHeight = latestFrameHeight;
+        if (camera == null || analysis.detection == null
+            || frameWidth <= 0 || frameHeight <= 0) {
+            return;
+        }
+        if (focusInFlight && now - lastWarmFocusMs < FOCUS_IN_FLIGHT_TIMEOUT_MS) {
+            return;
+        }
+        PointF center = analysis.detection.quad.center();
+        float normalizedX = center.x / frameWidth;
+        float normalizedY = center.y / frameHeight;
+        boolean firstForTrack = Float.isNaN(lastFocusX);
+        boolean moved = !firstForTrack && Math.hypot(
+            normalizedX - lastFocusX, normalizedY - lastFocusY
+        ) > FOCUS_REFRESH_DISTANCE;
+        boolean stillBlurred = analysis.state == AnalysisResult.State.WAITING_FOR_FOCUS
+            && now - lastWarmFocusMs >= FOCUS_RETRY_INTERVAL_MS;
+        if (!firstForTrack && !moved && !stillBlurred) {
             return;
         }
         lastWarmFocusMs = now;
+        lastFocusX = normalizedX;
+        lastFocusY = normalizedY;
         try {
             FocusMeteringAction action = new FocusMeteringAction.Builder(
-                meteringPoint(analysis, latestFrameWidth, latestFrameHeight),
+                meteringPoint(analysis, frameWidth, frameHeight),
                 FocusMeteringAction.FLAG_AF | FocusMeteringAction.FLAG_AE
             ).setAutoCancelDuration(2, TimeUnit.SECONDS).build();
-            camera.getCameraControl().startFocusAndMetering(action);
+            focusInFlight = true;
+            ListenableFuture<FocusMeteringResult> future =
+                camera.getCameraControl().startFocusAndMetering(action);
+            trace("focus:request reason=" + (firstForTrack ? "acquired"
+                : moved ? "moved" : "blurred"));
+            future.addListener(() -> focusInFlight = false,
+                ContextCompat.getMainExecutor(this));
         } catch (Exception ignored) {
             // Some camera providers do not expose metering; capture remains available.
+            focusInFlight = false;
         }
     }
 
@@ -1428,11 +1590,22 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
         if (timeoutMs <= 0L) {
             return;
         }
-        timeoutRunnable = () -> finishWithError(
-            "DETECTION_TIMEOUT",
-            "No se detectó un documento válido dentro del tiempo configurado.",
-            true
-        );
+        timeoutRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (capturing && !completed) {
+                    // A still is already being taken or validated; do not discard
+                    // a possibly good capture. A rejected still resets `capturing`.
+                    mainHandler.postDelayed(this, TIMEOUT_CAPTURE_GRACE_MS);
+                    return;
+                }
+                finishWithError(
+                    "DETECTION_TIMEOUT",
+                    "No se detectó un documento válido dentro del tiempo configurado.",
+                    true
+                );
+            }
+        };
         mainHandler.postDelayed(timeoutRunnable, timeoutMs);
     }
 

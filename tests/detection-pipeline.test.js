@@ -53,6 +53,21 @@ assert(androidActivity.includes('capture:final_preview'));
 assert(androidActivity.includes('beginCapture(true)'));
 assert(androidPlugin.includes('autoCapture debe ser booleano'));
 
+// Android performance and capture-timing safeguards.
+assert(androidEngine.includes('final class EdgeMap'));
+assert(!androidEngine.includes('edges.get(py, px)'));
+assert(androidEngine.includes('Imgproc.CHAIN_APPROX_SIMPLE'));
+assert(androidEngine.includes('MIN_PROPOSAL_AREA = MIN_CANDIDATE_AREA * MIN_CANDIDATE_SOLIDITY'));
+assert(androidTracker.includes('previousGray = current;'));
+assert(!androidTracker.includes('current.clone()'));
+assert(androidActivity.includes('public void onCaptureStarted()'));
+assert(androidActivity.includes('capture:shutter_preview'));
+assert(androidActivity.includes('state != AnalysisResult.State.READY'));
+assert(androidActivity.includes('FOCUS_REFRESH_DISTANCE'));
+assert(androidActivity.includes('retireAnalyzer(frameAnalyzer)'));
+assert(androidStill.includes('prefersStillGeometry'));
+assert(androidStill.includes('reason=stale_preview_track'));
+
 assert(plugin.includes('DniDocumentTracker.swift'));
 assert(!plugin.includes('DniGeometricDocumentDetector.swift'));
 assert(iosEngine.includes('VNDetectDocumentSegmentationRequest'));

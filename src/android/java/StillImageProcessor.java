@@ -13,6 +13,9 @@ import java.io.IOException;
 
 final class StillImageProcessor {
     private static final String TRACE_TAG = "DniScannerTrace";
+    private static final float MIN_STILL_AREA_RATIO = 0.92f;
+    private static final float MAX_STALE_PRIOR_EDGE_SUPPORT = 0.60f;
+    private static final float MIN_STILL_EDGE_SUPPORT_GAIN = 0.20f;
 
     static final class RetryableProcessingException extends Exception {
         final AnalysisResult.State state;
@@ -146,8 +149,15 @@ final class StillImageProcessor {
                         prior, detection.quad, stillFrame.width, stillFrame.height
                     );
                 if (distance > 0.035f || cornerDistance > 0.050f) {
+                    DocumentDetection stillDetection = detection;
                     detection = detectionForQuad(prior, 0.80f, stillFrame.width, stillFrame.height);
-                    trace("still:geometry source=preview_track");
+                    if (stillDetection != null
+                        && prefersStillGeometry(stillFrame, prior, detection, stillDetection)) {
+                        detection = stillDetection;
+                        trace("still:geometry source=still_detection reason=stale_preview_track");
+                    } else {
+                        trace("still:geometry source=preview_track");
+                    }
                 } else {
                     trace("still:geometry source=still_refinement distance=" + decimal(distance));
                 }
@@ -221,6 +231,9 @@ final class StillImageProcessor {
             RecognitionResult recognition = config.profile == ScanProfile.DNI
                 ? recognizer.recognize(corrected)
                 : RecognitionResult.unknown();
+            if (config.profile == ScanProfile.DNI) {
+                trace("still:recognition " + recognizer.lastDiagnostics());
+            }
             trace("still:accepted side=" + recognition.side
                 + " variant=" + recognition.variant
                 + " content=" + decimal(recognition.contentScore));
@@ -252,6 +265,27 @@ final class StillImageProcessor {
                 corrected.recycle();
             }
         }
+    }
+
+    /**
+     * The preview track stays authoritative unless the still itself clearly shows
+     * that it is stale: the still detection must be backed by much stronger edge
+     * evidence in the JPEG pixels and must not be a smaller inner contour (the
+     * printed frame of a DNI v3), which is the failure the preview track guards
+     * against. This catches a hand that moved between the last preview frame and
+     * the exposure without reintroducing preview/still disagreement rejections.
+     */
+    private boolean prefersStillGeometry(LumaFrame frame, DocumentQuad prior,
+                                         DocumentDetection priorDetection,
+                                         DocumentDetection stillDetection) {
+        if (stillDetection.areaFraction < priorDetection.areaFraction * MIN_STILL_AREA_RATIO) {
+            return false;
+        }
+        float[] support = engine.standardEdgeSupport(frame, prior, stillDetection.quad);
+        trace("still:edge_support preview=" + decimal(support[0])
+            + " still=" + decimal(support[1]));
+        return support[0] < MAX_STALE_PRIOR_EDGE_SUPPORT
+            && support[1] >= support[0] + MIN_STILL_EDGE_SUPPORT_GAIN;
     }
 
     private DocumentQuad normalizedPreviewPrior(int width, int height) {

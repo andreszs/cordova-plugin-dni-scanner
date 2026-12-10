@@ -65,6 +65,12 @@ final class ScannerConfig {
     final long motionStableDurationMs = 300L;
     final long motionSensorStartupTimeoutMs = 1000L;
     final long motionSensorStaleTimeoutMs = 750L;
+    /** Inertial quiet time required before an automatic shutter. */
+    final long captureMotionQuietMs = 450L;
+    /** A hand that never settles still gets a capture after this wait. */
+    final long captureMotionMaxWaitMs = 3000L;
+    /** Automatic stills discarded for motion during exposure, per session. */
+    final int maxMotionRejectedStills = 2;
 
     final long instructionStateConfirmationMs = 650L;
     final long instructionLossGraceMs = 500L;

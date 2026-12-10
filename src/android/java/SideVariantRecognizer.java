@@ -56,6 +56,14 @@ final class SideVariantRecognizer {
         new LayoutPrototype("front", 2,
             values(.404,.446,.375,.295,.337,.356,.490,.324,.415,.496,.538,.546),
             values(.060,.083,.073,.053,.112,.283,.091,.044,.107,.262,.150,.142)),
+        // Mean of 18 Xiaomi M2004J19C (MediaTek, MAXIMIZE_QUALITY) captures of
+        // a real v2 front under indoor light. Without it the front scored 0.77
+        // against 0.75 for the J7 v2 back prototype, so side confidence stayed at
+        // 0.73-0.75 and strict mode never confirmed the front. Only the
+        // non-reversible 4x3 layout signature is retained.
+        new LayoutPrototype("front", 2,
+            values(.182,.255,.071,.075,.134,.302,.258,.108,.198,.273,.323,.229),
+            values(.094,.074,.059,.064,.154,.187,.053,.054,.113,.113,.087,.068)),
         new LayoutPrototype("back", 2,
             values(.304,.357,.289,.198,.161,.155,.281,.210,.356,.392,.362,.301),
             values(.129,.154,.132,.000,.116,.133,.095,.001,.047,.051,.043,.036)),
@@ -101,6 +109,12 @@ final class SideVariantRecognizer {
     };
 
     private final ScannerConfig config;
+    private String lastDiagnostics = "";
+
+    /** Non-reversible scores and 4x3 statistics of the last call, for debugMode. */
+    String lastDiagnostics() {
+        return lastDiagnostics;
+    }
 
     SideVariantRecognizer(ScannerConfig config) {
         this.config = config;
@@ -124,6 +138,23 @@ final class SideVariantRecognizer {
 
         float sideConfidence = confidence(best.score, best.score - secondDifferentSide);
         float variantConfidence = confidence(best.score, best.score - secondDifferentVariant);
+        StringBuilder diagnostics = new StringBuilder();
+        for (Candidate candidate : all) {
+            diagnostics.append(candidate.side).append(candidate.variant)
+                .append('=').append(decimal(candidate.score))
+                .append('/').append(decimal(candidate.templateScore)).append(' ');
+        }
+        diagnostics.append("sideConf=").append(decimal(sideConfidence))
+            .append(" variantConf=").append(decimal(variantConfidence))
+            .append(" edge=").append(grid(selectedFeatures.edgeGrid))
+            .append(" sat=").append(grid(selectedFeatures.saturationGrid))
+            .append(" rules[mrz=").append(decimal(selectedFeatures.mrzScore))
+            .append(" wide=").append(decimal(selectedFeatures.wideRegionScore))
+            .append(" lowerRight=").append(decimal(selectedFeatures.localizedLowerRightScore))
+            .append(" photoL=").append(decimal(selectedFeatures.photoLeftScore))
+            .append(" photoR=").append(decimal(selectedFeatures.photoRightScore))
+            .append(']');
+        lastDiagnostics = diagnostics.toString();
         String side = sideConfidence >= config.minimumSideConfidence ? best.side : "unknown";
         Integer variant = variantConfidence >= config.minimumVariantConfidence ? best.variant : null;
         if ("unknown".equals(side)) {
@@ -362,6 +393,21 @@ final class SideVariantRecognizer {
             sum += values[index];
         }
         return sum / Math.max(1, end - start);
+    }
+
+    private static String decimal(float value) {
+        return String.format(java.util.Locale.US, "%.3f", value);
+    }
+
+    private static String grid(float[] values) {
+        StringBuilder text = new StringBuilder("(");
+        for (int index = 0; index < values.length; index++) {
+            if (index > 0) {
+                text.append(',');
+            }
+            text.append(decimal(values[index]));
+        }
+        return text.append(')').toString();
     }
 
     private static float[] values(double... values) {

@@ -39,6 +39,13 @@ final class OpenCvDocumentEngine {
     private static final float MIN_EDGE_SUPPORT = 0.41f;
     private static final float MIN_SIDE_EDGE_SUPPORT = 0.22f;
     private static final float MAX_PRIOR_DISTANCE = 0.14f;
+    private static final float MIN_CANDIDATE_SOLIDITY = 0.55f;
+    // A candidate needs quad area >= MIN_CANDIDATE_AREA and solidity
+    // (contour area / quad area) >= MIN_CANDIDATE_SOLIDITY, so smaller contours
+    // can never be accepted. Pruning them up-front only skips wasted work.
+    private static final double MIN_PROPOSAL_AREA = MIN_CANDIDATE_AREA * MIN_CANDIDATE_SOLIDITY;
+    private static final int EDGE_SAMPLES_PER_SIDE = 40;
+    private static final int EDGE_SEARCH_RADIUS = 2;
 
     private final ScannerConfig config;
     private final DetectionRegion detectionRegion;
@@ -142,12 +149,18 @@ final class OpenCvDocumentEngine {
         Mat hierarchy = new Mat();
         List<MatOfPoint> contours = new ArrayList<>();
         try {
-            Imgproc.findContours(edges, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_NONE);
+            // Copy the edge map to the Java heap once. Edge-support scoring samples
+            // thousands of pixels per candidate; per-pixel Mat.get() calls cross JNI
+            // and allocate on every lookup, which dominated detection time.
+            EdgeMap edgeMap = EdgeMap.from(edges, width, height);
+            // CHAIN_APPROX_SIMPLE only drops collinear chain points: area, perimeter,
+            // hull and polygon approximation are unchanged, with far fewer points.
+            Imgproc.findContours(edges, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE);
             List<ContourArea> proposals = new ArrayList<>();
             double pixels = width * (double) height;
             for (MatOfPoint contour : contours) {
                 double area = Math.abs(Imgproc.contourArea(contour));
-                if (area >= pixels * 0.012 && area <= pixels * MAX_CANDIDATE_AREA) {
+                if (area >= pixels * MIN_PROPOSAL_AREA && area <= pixels * MAX_CANDIDATE_AREA) {
                     proposals.add(new ContourArea(contour, area));
                 }
             }
@@ -155,7 +168,7 @@ final class OpenCvDocumentEngine {
             int count = Math.min(100, proposals.size());
             for (int index = 0; index < count; index++) {
                 addContourCandidates(
-                    proposals.get(index), edges, width, height, prior, strategy, output
+                    proposals.get(index), edgeMap, width, height, prior, strategy, output
                 );
             }
         } finally {
@@ -217,7 +230,7 @@ final class OpenCvDocumentEngine {
         }
     }
 
-    private void addContourCandidates(ContourArea contourArea, Mat edges, int width, int height,
+    private void addContourCandidates(ContourArea contourArea, EdgeMap edges, int width, int height,
                                       DocumentQuad prior, Strategy strategy,
                                       List<Candidate> output) {
         MatOfPoint contour = contourArea.contour;
@@ -237,7 +250,7 @@ final class OpenCvDocumentEngine {
         }
     }
 
-    private void propose(org.opencv.core.Point[] points, double contourArea, Mat edges,
+    private void propose(org.opencv.core.Point[] points, double contourArea, EdgeMap edges,
                          int width, int height, DocumentQuad prior, Strategy strategy,
                          List<Candidate> output) {
         if (points.length < 4) {
@@ -277,7 +290,7 @@ final class OpenCvDocumentEngine {
         }
     }
 
-    private Candidate scoreCandidate(DocumentQuad quad, double contourArea, Mat edges,
+    private Candidate scoreCandidate(DocumentQuad quad, double contourArea, EdgeMap edges,
                                      int width, int height, DocumentQuad prior,
                                      Strategy strategy) {
         if (quad == null || !validQuad(quad, width, height)) {
@@ -299,7 +312,7 @@ final class OpenCvDocumentEngine {
         if (!DocumentShapeGate.accepts(quad, width, height)) {
             return null;
         }
-        float[] sideSupports = edgeSupports(quad, edges, width, height);
+        float[] sideSupports = edgeSupports(quad, edges);
         float edgeSupport = average(sideSupports);
         if (edgeSupport < MIN_EDGE_SUPPORT) {
             return null;
@@ -310,7 +323,7 @@ final class OpenCvDocumentEngine {
             }
         }
         float solidity = clamp01((float) (contourArea / Math.max(1.0, quad.area())));
-        if (solidity < 0.55f) {
+        if (solidity < MIN_CANDIDATE_SOLIDITY) {
             return null;
         }
         PointF center = quad.center();
@@ -361,10 +374,10 @@ final class OpenCvDocumentEngine {
     }
 
     float edgeSupport(DocumentQuad quad, Mat edges, int width, int height) {
-        return average(edgeSupports(quad, edges, width, height));
+        return average(edgeSupports(quad, EdgeMap.from(edges, width, height)));
     }
 
-    private float[] edgeSupports(DocumentQuad quad, Mat edges, int width, int height) {
+    private static float[] edgeSupports(DocumentQuad quad, EdgeMap edges) {
         PointF[] points = {
             quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft
         };
@@ -373,30 +386,41 @@ final class OpenCvDocumentEngine {
             PointF first = points[side];
             PointF second = points[(side + 1) % 4];
             int supported = 0;
-            int samples = 40;
-            for (int sample = 0; sample < samples; sample++) {
-                float t = 0.08f + 0.84f * (sample + 0.5f) / samples;
+            for (int sample = 0; sample < EDGE_SAMPLES_PER_SIDE; sample++) {
+                float t = 0.08f + 0.84f * (sample + 0.5f) / EDGE_SAMPLES_PER_SIDE;
                 int x = Math.round(first.x + (second.x - first.x) * t);
                 int y = Math.round(first.y + (second.y - first.y) * t);
-                boolean found = false;
-                for (int dy = -2; dy <= 2 && !found; dy++) {
-                    for (int dx = -2; dx <= 2; dx++) {
-                        int px = x + dx;
-                        int py = y + dy;
-                        if (px >= 0 && px < width && py >= 0 && py < height
-                            && edges.get(py, px)[0] > 0) {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-                if (found) {
+                if (edges.hasEdgeNear(x, y, EDGE_SEARCH_RADIUS)) {
                     supported++;
                 }
             }
-            supports[side] = supported / (float) samples;
+            supports[side] = supported / (float) EDGE_SAMPLES_PER_SIDE;
         }
         return supports;
+    }
+
+    /**
+     * Average four-side edge evidence of each quad against one standard Canny
+     * edge map of the frame, so several geometries can be compared fairly.
+     */
+    float[] standardEdgeSupport(LumaFrame frame, DocumentQuad... quads) {
+        Mat gray = gray(frame);
+        Mat edges = null;
+        try {
+            edges = preprocess(gray, Strategy.STANDARD);
+            EdgeMap edgeMap = EdgeMap.from(edges, frame.width, frame.height);
+            float[] result = new float[quads.length];
+            for (int index = 0; index < quads.length; index++) {
+                result[index] = quads[index] == null
+                    ? 0f : average(edgeSupports(quads[index], edgeMap));
+            }
+            return result;
+        } finally {
+            gray.release();
+            if (edges != null) {
+                edges.release();
+            }
+        }
     }
 
     private static float average(float[] values) {
@@ -696,6 +720,53 @@ final class OpenCvDocumentEngine {
     }
 
     private enum Strategy { STANDARD, DOG, CLAHE, ADAPTIVE }
+
+    /** Heap copy of a binary CV_8UC1 edge image for cheap random access. */
+    static final class EdgeMap {
+        final byte[] data;
+        final int width;
+        final int height;
+
+        private EdgeMap(byte[] data, int width, int height) {
+            this.data = data;
+            this.width = width;
+            this.height = height;
+        }
+
+        static EdgeMap from(Mat edges, int width, int height) {
+            Mat source = edges;
+            boolean copied = false;
+            if (!edges.isContinuous()) {
+                source = edges.clone();
+                copied = true;
+            }
+            try {
+                byte[] data = new byte[width * height];
+                source.get(0, 0, data);
+                return new EdgeMap(data, width, height);
+            } finally {
+                if (copied) {
+                    source.release();
+                }
+            }
+        }
+
+        boolean hasEdgeNear(int x, int y, int radius) {
+            int top = Math.max(0, y - radius);
+            int bottom = Math.min(height - 1, y + radius);
+            int left = Math.max(0, x - radius);
+            int right = Math.min(width - 1, x + radius);
+            for (int py = top; py <= bottom; py++) {
+                int row = py * width;
+                for (int px = left; px <= right; px++) {
+                    if (data[row + px] != 0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
 
     private static final class ContourArea {
         final MatOfPoint contour;

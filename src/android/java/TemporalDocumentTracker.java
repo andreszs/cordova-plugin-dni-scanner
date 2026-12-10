@@ -173,7 +173,10 @@ final class TemporalDocumentTracker implements AutoCloseable {
             remember(current);
             return result;
         } finally {
-            current.release();
+            // remember() keeps ownership of the frame for the next optical-flow pass.
+            if (current != previousGray) {
+                current.release();
+            }
         }
     }
 
@@ -333,10 +336,10 @@ final class TemporalDocumentTracker implements AutoCloseable {
     }
 
     private void remember(Mat current) {
-        if (previousGray != null) {
+        if (previousGray != null && previousGray != current) {
             previousGray.release();
         }
-        previousGray = current.clone();
+        previousGray = current;
     }
 
     private void resetStability() {
