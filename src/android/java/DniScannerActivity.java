@@ -1544,6 +1544,15 @@ public final class DniScannerActivity extends Activity implements LifecycleOwner
     }
 
     private String statusText(AnalysisResult.State state) {
+        String text = dniStatusText(state);
+        if (scanProfile != ScanProfile.GENERIC_CARD) {
+            return text;
+        }
+        // A generic card (licence, vehicle card, bank card) is not a DNI.
+        return text.replace("del DNI", "de la tarjeta").replace("el DNI", "la tarjeta");
+    }
+
+    private String dniStatusText(AnalysisResult.State state) {
         switch (state) {
             case MOVE_CLOSER:
                 return "Acercá la cámara";

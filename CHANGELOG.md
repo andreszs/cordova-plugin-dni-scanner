@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3 - 2026-12-10
+
+- Android: with `profile: "genericCard"` the on-screen guidance no longer calls the document a DNI; the shadow, edge and focus messages now refer to "la tarjeta".
+
 ## 0.4.2 - 2026-12-10
 
 - Android: automatic capture now waits for the inertial sensors to report a quiet phone (450 ms without rotation or acceleration above the motion thresholds) before the shutter, showing "Mantené el teléfono quieto" meanwhile. A capture whose pre-shutter delay or exposure coincides with device motion is discarded and retried, because Laplacian sharpness does not detect directional motion blur. The gate cannot block a session: it is skipped on devices without sensors, relaxed after 3 s of continuous waiting, limited to two discarded stills, and never applied to manual capture.
